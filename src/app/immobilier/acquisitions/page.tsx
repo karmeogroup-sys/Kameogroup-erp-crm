@@ -1,5 +1,5 @@
 "use client";
-import {useEffect,useMemo,useState} from "react";
+import {useCallback,useEffect,useMemo,useRef,useState} from "react";
 import Link from "next/link";
 import Shell from "@/components/Shell";
 import {supabaseBrowser} from "@/lib/supabase";
@@ -7,9 +7,11 @@ import {acquisitionBalance,canIssueFullPaymentCertificate} from "@/lib/immobilie
 
 type Acquisition={id:string;asset_id:string;seller_name:string;contract_price:number;status:string;created_at:string};
 type Asset={id:string;code:string;designation:string;purpose:string;location:string;serviced:boolean};
-type Payment={id:string;acquisition_id:string;amount:number;status:string;payment_date:string;receipt_number:string|null;external_reference:string};
+type Payment={id:string;acquisition_id:string;amount:number;status:string;payment_date:string;receipt_number:string|null;external_reference:string;payment_method:string|null};
 type Installment={id:string;acquisition_id:string;amount:number;due_date:string};
 const money=(n:number)=>n.toLocaleString("fr-FR")+" FCFA";
+const methods:Record<string,string>={cash:"Espèces",bank_transfer:"Virement bancaire",cheque:"Chèque",wave:"Wave",orange_money:"Orange Money",mtn_momo:"MTN MoMo",other:"Autre"};
+const today=()=>new Date().toISOString().slice(0,10);
 
 export default function AcquisitionsPage(){
  const sb=useMemo(()=>supabaseBrowser(),[]);
@@ -23,28 +25,18 @@ export default function AcquisitionsPage(){
  const [form,setForm]=useState({code:"",designation:"",purpose:"revente",location:"",seller:"",price:"",area:"",serviced:false});
  const [saving,setSaving]=useState(false);
  const [active,setActive]=useState<string|null>(null);
- const [entry,setEntry]=useState({kind:"echeance",amount:"",date:new Date().toISOString().slice(0,10),reference:""});
- async function submitEntry(e:React.FormEvent){e.preventDefault();if(!sb||!active||saving)return;const amount=Number(entry.amount);if(!Number.isSafeInteger(amount)||amount<=0){setError("Montant FCFA invalide.");return;}setSaving(true);setError("");const result=entry.kind==="echeance"?await sb.rpc("re_add_installment",{p_acquisition_id:active,p_due_date:entry.date,p_amount:amount}):await sb.rpc("re_record_acquisition_payment",{p_acquisition_id:active,p_amount:amount,p_payment_date:entry.date,p_reference:entry.reference.trim()});setSaving(false);if(result.error){setError(result.error.message);return;}window.location.reload();}
-
- async function createAcquisition(e:React.FormEvent){e.preventDefault();if(!sb||saving)return;setSaving(true);setError("");const {error:err}=await sb.rpc("re_create_acquisition",{p_code:form.code.trim(),p_designation:form.designation.trim(),p_purpose:form.purpose,p_location:form.location.trim(),p_serviced:form.serviced,p_seller_name:form.seller.trim(),p_price:Number(form.price),p_area:form.area?Number(form.area):null,p_supplier_id:null});setSaving(false);if(err){setError(err.message);return;}window.location.reload();}
- useEffect(()=>{
-  let active=true;
-  (async()=>{
-   if(!sb){setError("Configuration Supabase indisponible.");setLoading(false);return;}
-   const results=await Promise.all([
-    sb.from("re_acquisitions").select("id,asset_id,seller_name,contract_price,status,created_at").order("created_at",{ascending:false}),
-    sb.from("re_acquisition_assets").select("id,code,designation,purpose,location,serviced"),
-    sb.from("re_acquisition_payments").select("id,acquisition_id,amount,status,payment_date,receipt_number,external_reference"),
-    sb.from("re_acquisition_installments").select("id,acquisition_id,amount,due_date")
-   ]);
-   if(!active)return;
-   const failure=results.find(r=>r.error);
-   if(failure?.error)setDataError("Données indisponibles : "+failure.error.message);
-   else{setAcquisitions(results[0].data||[]);setAssets(results[1].data||[]);setPayments(results[2].data||[]);setInstallments(results[3].data||[]);}
-   setLoading(false);
-  })();
-  return()=>{active=false};
- },[sb]);
+ const [entry,setEntry]=useState({kind:"versement",amount:"",date:today(),reference:"",method:"cash"});const [success,setSuccess]=useState("");const lock=useRef(false);const request=useRef<{key:string;id:string}|null>(null);
+ const load=useCallback(async()=>{setLoading(true);setDataError("");try{if(!sb)throw new Error("Configuration Supabase indisponible.");const results=await Promise.all([
+ sb.from("re_acquisitions").select("id,asset_id,seller_name,contract_price,status,created_at").order("created_at",{ascending:false}),
+ sb.from("re_acquisition_assets").select("id,code,designation,purpose,location,serviced"),
+ sb.from("re_acquisition_payments").select("id,acquisition_id,amount,status,payment_date,receipt_number,external_reference,payment_method").order("payment_date",{ascending:false}).order("id"),
+ sb.from("re_acquisition_installments").select("id,acquisition_id,amount,due_date").order("due_date")
+ ]);const failure=results.find(r=>r.error);if(failure?.error)throw failure.error;if(results.some(r=>(r.data||[]).length>=1000))throw new Error("Volume maximal atteint : pagination nécessaire avant tout nouveau versement.");setAcquisitions(results[0].data||[]);setAssets(results[1].data||[]);setPayments(results[2].data||[]);setInstallments(results[3].data||[]);}catch(e:any){setDataError("Données indisponibles : "+(e?.message||"Réessayez."));}finally{setLoading(false);}},[sb]);
+ useEffect(()=>{void load()},[load]);
+ function openEntry(id:string,kind:string){if(lock.current)return;setActive(id);setError("");setSuccess("");setEntry({kind,amount:"",date:today(),reference:"",method:"cash"});}
+ async function submitEntry(e:React.FormEvent){e.preventDefault();if(!sb||!active||lock.current||loading||dataError)return;setError("");setSuccess("");const amount=Number(entry.amount),a=acquisitions.find(x=>x.id===active);if(!a||a.status!=="en_cours"){setError("Acquisition indisponible ou soldée.");return;}if(!Number.isSafeInteger(amount)||amount<=0){setError("Montant FCFA invalide.");return;}if(entry.kind==="versement"){const remaining=Number(a.contract_price)-payments.filter(p=>p.acquisition_id===a.id&&p.status==="confirme").reduce((s,p)=>s+Number(p.amount),0);if(amount>remaining){setError("Versement supérieur au solde restant : "+money(remaining));return;}if(!entry.date||entry.date>today()){setError("Date de versement invalide ou future.");return;}if(entry.method!=="cash"&&entry.reference.trim().length<3){setError("Référence du justificatif obligatoire.");return;}if(!window.confirm("Confirmer un versement de "+money(amount)+" déjà effectué ? Le journal de trésorerie sera mis à jour automatiquement."))return;}
+ lock.current=true;setSaving(true);try{const key=JSON.stringify([active,amount,entry.date,entry.method,entry.reference.trim()]);if(entry.kind==="versement"&&request.current?.key!==key)request.current={key,id:crypto.randomUUID()};const result=entry.kind==="echeance"?await sb.rpc("re_add_installment",{p_acquisition_id:active,p_due_date:entry.date,p_amount:amount}):await sb.rpc("re_record_acquisition_payment_v2",{p_acquisition_id:active,p_amount:amount,p_payment_date:entry.date,p_method:entry.method,p_reference:entry.reference.trim(),p_request_id:request.current!.id});if(result.error)throw result.error;request.current=null;setActive(null);setSuccess(entry.kind==="versement"?"Versement confirmé. Reçu et écriture de trésorerie enregistrés.":"Échéance ajoutée.");await load();}catch(e:any){setError(e?.message||"Enregistrement impossible. Vérifiez l'historique avant de réessayer.");}finally{lock.current=false;setSaving(false);}}
+ async function createAcquisition(e:React.FormEvent){e.preventDefault();if(!sb||lock.current||loading)return;lock.current=true;setSaving(true);setError("");setSuccess("");try{const {error:err}=await sb.rpc("re_create_acquisition",{p_code:form.code.trim(),p_designation:form.designation.trim(),p_purpose:form.purpose,p_location:form.location.trim(),p_serviced:form.serviced,p_seller_name:form.seller.trim(),p_price:Number(form.price),p_area:form.area?Number(form.area):null,p_supplier_id:null});if(err)throw err;setForm({code:"",designation:"",purpose:"revente",location:"",seller:"",price:"",area:"",serviced:false});setSuccess("Acquisition enregistrée.");await load();}catch(e:any){setError(e?.message||"Création impossible.");}finally{lock.current=false;setSaving(false);}}
  const escapeHtml=(value:unknown)=>String(value??"").replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]||ch));
  function printDocument(a:Acquisition,payment?:Payment){
   const asset=assets.find(x=>x.id===a.asset_id),confirmed=payments.filter(x=>x.acquisition_id===a.id&&x.status==="confirme");
@@ -59,7 +51,7 @@ export default function AcquisitionsPage(){
    ["Vendeur",a.seller_name],["Prix contractuel",money(Number(a.contract_price))],
    ["Total des versements confirmés",money(totalPaid)],["Solde restant",money(Math.max(0,Number(a.contract_price)-totalPaid))]
   ];
-  if(payment){lines.push(["N° de reçu",payment.receipt_number],["Date du versement",payment.payment_date],["Montant reçu",money(Number(payment.amount))],["Référence de transaction",payment.external_reference]);}
+  if(payment){lines.push(["N° de reçu",payment.receipt_number],["Date du versement",payment.payment_date],["Montant versé",money(Number(payment.amount))],["Mode de paiement",methods[payment.payment_method||""]||"Non renseigné"],["Référence de transaction",payment.external_reference]);}
   const rows=lines.map(([label,value])=>"<tr><th>"+escapeHtml(label)+"</th><td>"+escapeHtml(value)+"</td></tr>").join("");
   const note=payment?"Justificatif interne du versement confirmé.":"Atteste uniquement du règlement intégral du prix contractuel enregistré. Ne constitue ni un titre foncier ni un acte de transfert de propriété.";
   w.document.write('<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>'+escapeHtml(title)+'</title><style>@page{size:A4 portrait;margin:18mm}body{font:14px Arial,sans-serif;color:#203044}h1{color:#a47a2e}table{width:100%;border-collapse:collapse;margin:24px 0}td,th{padding:12px;border-bottom:1px solid #ddd;text-align:left}th{width:42%}.foot{margin-top:40px}</style></head><body><h1>KARMEO GROUP</h1><p>L’art de réaliser vos rêves</p><h2>'+escapeHtml(title)+'</h2><table>'+rows+'</table><p>'+escapeHtml(note)+'</p><p class="foot">Établi le '+escapeHtml(new Date().toLocaleDateString("fr-FR"))+'<br><br>Visa / signature autorisée : _____________________</p></body></html>');
@@ -72,9 +64,9 @@ export default function AcquisitionsPage(){
  return <Shell title="Acquisitions immobilières">
   <section className="crmHero"><div><span className="dashBadge">IMMOBILIER · ACQUISITIONS</span><h2>Acquisitions & patrimoine</h2><p>Terrains viabilisés ou non, acquisitions pour revente et patrimoine conservé.</p></div><Link className="miniBtn" href="/immobilier">← Immobilier</Link></section>
   {inconsistent&&<p role="alert">Anomalie de rapprochement : au moins une acquisition présente des montants incohérents. Vérification financière requise.</p>}
-  {error&&<p role="alert" style={{color:"#b42318",padding:12}}>{error}</p>}
+  {error&&!active&&<p role="alert" style={{color:"#b42318",padding:12}}>{error}</p>}{success&&<p role="status" style={{color:"#16845b"}}>{success}</p>}
   <section className="crmStats"><article><span>Dossiers</span><strong>{acquisitions.length}</strong></article><article><span>Engagements contractuels</span><strong>{money(total)}</strong></article><article><span>Restant à payer</span><strong>{remaining===null?"À vérifier":money(remaining)}</strong></article><article><span>Versements confirmés</span><strong>{remaining===null?"À vérifier":money(total-remaining)}</strong></article></section>
-  {loading?<p>Chargement des acquisitions…</p>:dataError?<section className="crmEmpty"><strong>Module en préparation</strong><p role="alert">{dataError}</p><p>Les migrations et contrôles de paiement doivent être validés avant toute saisie.</p></section>:
+  {loading?<p>Chargement des acquisitions…</p>:dataError?<section className="crmEmpty"><strong>Chargement impossible</strong><p role="alert">{dataError}</p><button className="btn" onClick={()=>void load()}>Réessayer</button></section>:
   <section className="crmEmpty" style={{textAlign:"left"}}><h3>Dossiers d'acquisition</h3>
   {!acquisitions.length?<p>Aucune acquisition enregistrée.</p>:acquisitions.map(a=>{
    const asset=assets.find(x=>x.id===a.asset_id),p=paid(a.id),balance=Number(a.contract_price)-p,next=installments.filter(i=>i.acquisition_id===a.id).sort((x,y)=>x.due_date.localeCompare(y.due_date))[0];
@@ -83,11 +75,11 @@ export default function AcquisitionsPage(){
     <p>Vendeur : {a.seller_name} · {asset?.purpose==="patrimoine"?"Patrimoine":"Revente"} · {asset?.serviced?"Viabilisé":"Non viabilisé"}</p>
     <small>{asset?.location||"Localisation non renseignée"} · {a.status}</small>
     <p>Prix : {money(Number(a.contract_price))} · Versé : {money(p)} · <b>Solde : {money(balance)}</b></p>
-    {next&&<small>Première échéance prévue : {next.due_date}</small>}
-    {payments.filter(x=>x.acquisition_id===a.id&&x.status==="confirme"&&x.receipt_number).map(x=><button key={x.id} type="button" className="miniBtn" style={{marginRight:8,marginTop:8}} onClick={()=>printDocument(a,x)}>Imprimer reçu {x.receipt_number}</button>)}
+    {next&&<small>Première échéance planifiée : {next.due_date}</small>}<div style={{background:"#e5e7eb",height:10,borderRadius:6,overflow:"hidden",margin:"10px 0"}}><div style={{width:Math.min(100,Math.max(0,p/Number(a.contract_price)*100))+"%",height:"100%",background:"#16845b"}}/></div><small>{(p/Number(a.contract_price)*100).toFixed(1)} % réglé</small>
+    {payments.filter(x=>x.acquisition_id===a.id&&x.status==="confirme"&&x.receipt_number).map(x=><button key={x.id} type="button" className="miniBtn" style={{marginRight:8,marginTop:8}} onClick={()=>printDocument(a,x)}>{x.payment_date} · {money(Number(x.amount))} · {methods[x.payment_method||""]||"Mode non renseigné"} · Reçu</button>)}
     {(()=>{try{return canIssueFullPaymentCertificate(a.contract_price,payments.filter(x=>x.acquisition_id===a.id),a.status);}catch{return false;}})()&&<button type="button" className="miniBtn" onClick={()=>printDocument(a)}>Attestation de paiement intégral</button>}
-    <div style={{marginTop:12}}><button className="miniBtn" onClick={()=>{setActive(active===a.id?null:a.id);setEntry({kind:"echeance",amount:"",date:new Date().toISOString().slice(0,10),reference:""});}}>Échéancier / versement</button></div>
-    {active===a.id&&<form onSubmit={submitEntry} style={{display:"grid",gap:8,maxWidth:480,marginTop:12}}><label>Opération<select value={entry.kind} onChange={e=>setEntry({...entry,kind:e.target.value})}><option value="echeance">Ajouter une échéance</option><option value="versement">Enregistrer un versement confirmé</option></select></label><label>Montant FCFA<input required type="number" min="1" step="1" value={entry.amount} onChange={e=>setEntry({...entry,amount:e.target.value})}/></label><label>Date<input required type="date" value={entry.date} onChange={e=>setEntry({...entry,date:e.target.value})}/></label>{entry.kind==="versement"&&<label>Référence bancaire / transaction<input required minLength={3} value={entry.reference} onChange={e=>setEntry({...entry,reference:e.target.value})}/></label>}<button className="btn goldBtn" disabled={saving}>{saving?"Enregistrement…":"Valider l’opération"}</button></form>}
+    {a.status==="en_cours"&&balance>0&&<div style={{marginTop:12,display:"flex",gap:8,flexWrap:"wrap"}}><button className="btn goldBtn" disabled={saving} onClick={()=>openEntry(a.id,"versement")}>+ Nouveau versement</button><button className="miniBtn" disabled={saving} onClick={()=>openEntry(a.id,"echeance")}>+ Échéance</button></div>}
+    {active===a.id&&<form onSubmit={submitEntry} style={{display:"grid",gap:8,maxWidth:480,marginTop:12}}><h3>{entry.kind==="versement"?"Enregistrer un versement effectué":"Ajouter une échéance"}</h3><p>Solde actuel : {money(balance)}</p><label>Montant FCFA<input required type="number" min="1" max={entry.kind==="versement"?balance:undefined} step="1" value={entry.amount} onChange={e=>setEntry({...entry,amount:e.target.value})}/></label>{entry.kind==="versement"&&<small>Solde après versement : {money(Math.max(0,balance-Number(entry.amount||0)))}</small>}<label>Date<input required type="date" max={entry.kind==="versement"?today():undefined} value={entry.date} onChange={e=>setEntry({...entry,date:e.target.value})}/></label>{entry.kind==="versement"&&<><label>Mode de paiement<select value={entry.method} onChange={e=>setEntry({...entry,method:e.target.value})}>{Object.entries(methods).map(([v,l])=><option key={v} value={v}>{l}</option>)}</select></label><label>Référence du justificatif {entry.method==="cash"?"(facultative — générée automatiquement si vide)":"(obligatoire)"}<input required={entry.method!=="cash"} minLength={3} maxLength={150} value={entry.reference} onChange={e=>setEntry({...entry,reference:e.target.value})}/></label></>}{error&&<p role="alert" style={{color:"#b42318"}}>{error}</p>}<button className="btn goldBtn" disabled={saving}>{saving?"Enregistrement…":entry.kind==="versement"?"Confirmer le versement":"Ajouter l’échéance"}</button><button type="button" className="miniBtn" disabled={saving} onClick={()=>{setActive(null);setError("");}}>Fermer</button></form>}
    </article>;
   })}</section>}
   {!loading&&!dataError&&<section className="crmEmpty" style={{textAlign:"left"}}><h3>Nouvelle acquisition</h3><form onSubmit={createAcquisition} style={{display:"grid",gap:12,maxWidth:650}}>

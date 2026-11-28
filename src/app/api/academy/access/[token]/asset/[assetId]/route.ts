@@ -11,7 +11,7 @@ export async function GET(_req:Request,{params}:Ctx){
  if(!a)return new NextResponse('Contenu introuvable',{status:404});
  const {data:signed,error}=await sb.storage.from('academy-private').createSignedUrl(a.storage_path,300);
  if(error||!signed)return new NextResponse('Lien temporaire indisponible',{status:500});
- const {error:countError}=await sb.rpc('increment_training_download',{p_entitlement_id:e.id});
- if(countError)return new NextResponse('Impossible de comptabiliser cet accès',{status:500});
- return NextResponse.redirect(signed.signedUrl,302);
+ const {data:claimedPath,error:countError}=await sb.rpc('public_training_asset_path',{p_token:token,p_asset_id:assetId});
+ if(countError||claimedPath!==a.storage_path)return new NextResponse('Accès refusé',{status:403});
+ const response=NextResponse.redirect(signed.signedUrl,302); response.headers.set('Cache-Control','private, no-store'); return response;
 }
